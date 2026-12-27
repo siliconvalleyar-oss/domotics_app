@@ -6,7 +6,7 @@ import '../models/device.dart';
 class RaspberryService {
   static const String baseUrl = 'http://raspberry.local:8080';
 
-  Future<Device?> getSensorData() async {
+  Future<List<Device>?> getSensorData() async {
     try {
       final response = await http.get(
         Uri.parse('$baseUrl/api/readings'),
@@ -18,19 +18,34 @@ class RaspberryService {
         final aht21b = data['aht21b'] as Map<String, dynamic>?;
         if (aht21b != null && aht21b['ok'] as bool) {
           final temperature = (aht21b['temperature_c'] as num).toDouble();
+          final humidity = (aht21b['humidity_pct'] as num).toDouble();
 
-          return Device(
-            id: 'raspberry_sensors',
-            name: 'Sensores Raspberry Pi',
-            type: DeviceType.temperature,
-            isOn: aht21b['ok'] as bool,
-            value: temperature,
-            minValue: -40,
-            maxValue: 80,
-            unit: '°C',
-            city: '',
-            customTopic: '',
-          );
+          return [
+            Device(
+              id: 'raspberry_sensors',
+              name: 'Sensores Raspberry Pi',
+              type: DeviceType.temperature,
+              isOn: aht21b['ok'] as bool,
+              value: temperature,
+              minValue: -40,
+              maxValue: 80,
+              unit: '°C',
+              city: '',
+              customTopic: '',
+            ),
+            Device(
+              id: 'raspberry_sensors',
+              name: 'Sensores Raspberry Pi',
+              type: DeviceType.humidity,
+              isOn: aht21b['ok'] as bool,
+              value: humidity,
+              minValue: 0,
+              maxValue: 100,
+              unit: '%',
+              city: '',
+              customTopic: '',
+            ),
+          ];
         }
       }
       return null;
