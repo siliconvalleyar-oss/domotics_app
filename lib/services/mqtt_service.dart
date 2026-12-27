@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 import '../models/broker_config.dart';
+import '../models/mqtt_log_entry.dart';
 
 class MqttService {
   MqttServerClient? _client;
@@ -13,17 +15,18 @@ class MqttService {
       StreamController<bool>.broadcast();
   final StreamController<Map<String, dynamic>> _messageController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<MqttLogEntry> _logController =
+      StreamController<MqttLogEntry>.broadcast();
 
   Stream<bool> get connectionStream => _connectionController.stream;
   Stream<Map<String, dynamic>> get messageStream => _messageController.stream;
+  Stream<MqttLogEntry> get logStream => _logController.stream;
   bool get isConnected => _isConnected;
   BrokerConfig get config => _config;
 
   MqttService({BrokerConfig? config})
       : _config = config ?? BrokerConfig();
 
-  /// Actualiza la configuración del broker.
-  /// Si está conectado, se desconecta automáticamente.
   void updateConfig(BrokerConfig newConfig) {
     _config = newConfig;
     if (_isConnected) {
@@ -35,25 +38,26 @@ class MqttService {
     if (_isConnected) return true;
 
     try {
-      _client = MqttServerClient(_config.host, _config.clientId);
-      _client!.port = _config.port;
+      if (kIsWeb) {
+        final wsUrl = 'ws://${_config.host}:${_config.webSocketPort}/mqtt';
+        _client = MqttServerClient(wsUrl, _config.clientId);
+      } else {
+        _client = MqttServerClient(_config.host, _config.clientId);
+        _client!.port = _config.port;
+      }
       _client!.keepAlivePeriod = 30;
       _client!.connectTimeoutPeriod = 5000;
       _client!.logging(on: false);
 
-      // Configurar callbacks
       _client!.onConnected = _onConnected;
       _client!.onDisconnected = _onDisconnected;
       _client!.onSubscribed = _onSubscribed;
       _client!.pongCallback = _pong;
 
-      // Conexión con autenticación
-      final connMessage = MqttConnectMessage()
-          .authenticateAs(
-              _config.username.isNotEmpty ? _config.username : null,
-              _config.password.isNotEmpty ? _config.password : null)
-          .startClean()
-          .withWillQos(MqttQos.atLeastOnce);
+      final connMessage = MqttConnectMessage().startClean().withWillQos(MqttQos.atLeastOnce);
+      if (_config.username.isNotEmpty && _config.password.isNotEmpty) {
+        connMessage.authenticateAs(_config.username, _config.password);
+      }
       _client!.connectionMessage = connMessage;
 
       await _client!.connect();
@@ -61,8 +65,6 @@ class MqttService {
       if (_client!.connectionStatus!.state == MqttConnectionState.connected) {
         _isConnected = true;
 
-        // Escuchar mensajes (antes de emitir connected para que las suscripciones
-        // se hagan después de tener el listener activo)
         _client!.updates?.listen(_onMessageReceived);
 
         _connectionController.add(true);
@@ -75,6 +77,7 @@ class MqttService {
     } catch (e) {
       _isConnected = false;
       _connectionController.add(false);
+      print('MQTT connection error: $e');
       return false;
     }
   }
@@ -90,18 +93,28 @@ class MqttService {
   }
 
   void _onSubscribed(String topic) {
-    // Suscripción exitosa
+    _logController.add(MqttLogEntry(
+      timestamp: DateTime.now(),
+      topic: topic,
+      payload: 'SUSCRITO',
+      direction: MqttDirection.received,
+    ));
   }
 
-  void _pong() {
-    // Pong recibido
-  }
+  void _pong() {}
 
   void _onMessageReceived(List<MqttReceivedMessage<MqttMessage>> messages) {
     for (final message in messages) {
       final topic = message.topic;
       final payload = message.payload as MqttPublishMessage;
       final data = utf8.decode(payload.payload.message);
+
+      _logController.add(MqttLogEntry(
+        timestamp: DateTime.now(),
+        topic: topic,
+        payload: data,
+        direction: MqttDirection.received,
+      ));
 
       try {
         final json = jsonDecode(data) as Map<String, dynamic>;
@@ -130,11 +143,37 @@ class MqttService {
     final builder = MqttClientPayloadBuilder();
     builder.addString(payload);
 
+    _logController.add(MqttLogEntry(
+      timestamp: DateTime.now(),
+      topic: topic,
+      payload: payload,
+      direction: MqttDirection.published,
+    ));
+
     await _client!.publishMessage(topic, qos, builder.payload!);
   }
 
-  Future<void> publishCommand(String topic, String command) async {
-    await publish(topic, {'command': command});
+  /// Publica un comando on/off con deviceId
+  Future<void> publishCommand(String topic, String command, String deviceId) async {
+    await publish(topic, {'command': command, 'deviceId': deviceId});
+  }
+
+  /// Publica un payload en crudo (string plano)
+  Future<void> publishRaw(String topic, String rawPayload,
+      {MqttQos qos = MqttQos.atLeastOnce}) async {
+    if (!_isConnected || _client == null) return;
+
+    final builder = MqttClientPayloadBuilder();
+    builder.addString(rawPayload);
+
+    _logController.add(MqttLogEntry(
+      timestamp: DateTime.now(),
+      topic: topic,
+      payload: rawPayload,
+      direction: MqttDirection.published,
+    ));
+
+    await _client!.publishMessage(topic, qos, builder.payload!);
   }
 
   Future<void> disconnect() async {
@@ -150,5 +189,6 @@ class MqttService {
     disconnect();
     _connectionController.close();
     _messageController.close();
+    _logController.close();
   }
 }

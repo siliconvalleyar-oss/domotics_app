@@ -4,9 +4,11 @@ import 'package:animations/animations.dart';
 import '../app_theme.dart';
 import '../models/device.dart';
 import '../services/mqtt_service.dart';
+import '../services/config_persistence.dart';
 import '../widgets/device_card.dart';
 import 'device_detail_screen.dart';
 import 'broker_config_screen.dart';
+import 'add_device_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   final MqttService mqttService;
@@ -22,13 +24,16 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   late AnimationController _fabAnimationController;
   bool _isConnected = false;
   String _selectedRoom = 'Todos';
+  bool _loaded = false;
 
   final List<String> _rooms = ['Todos', 'Sala', 'Dormitorio', 'Cocina', 'Entrada', 'Exterior', 'General'];
 
   @override
   void initState() {
     super.initState();
-    _devices = Device.sampleDevices;
+    _devices = List.from(Device.sampleDevices);
+    _loadDevices();
+
     _fabAnimationController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1500),
@@ -37,9 +42,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     widget.mqttService.connectionStream.listen((connected) {
       if (mounted) {
         setState(() => _isConnected = connected);
-        if (connected) {
-          _subscribeToTopics();
-        }
+        if (connected) _subscribeToTopics();
       }
     });
 
@@ -47,21 +50,39 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
       _handleMqttMessage(message);
     });
 
-    // Auto-conectar al iniciar
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectToBroker());
+  }
+
+  Future<void> _loadDevices() async {
+    final saved = await ConfigPersistence.loadDevices();
+    if (saved.isNotEmpty && mounted) {
+      setState(() {
+        _devices = [...Device.sampleDevices, ...saved];
+        _loaded = true;
+      });
+    } else {
+      if (mounted) setState(() => _loaded = true);
+    }
   }
 
   void _subscribeToTopics() {
     for (final device in _devices) {
-      widget.mqttService.subscribe('${device.type.mqttTopic}/status');
+      widget.mqttService.subscribe('${device.effectiveTopic}/status');
     }
   }
 
   void _handleMqttMessage(Map<String, dynamic> message) {
     final topic = message['topic'] as String? ?? '';
-    debugPrint('MQTT message received on $topic: $message');
+    final msgDeviceId = message['deviceId'] as String?;
+
     for (final device in _devices) {
-      if (topic.startsWith(device.type.mqttTopic)) {
+      bool matches;
+      if (msgDeviceId != null) {
+        matches = device.id == msgDeviceId;
+      } else {
+        matches = topic.startsWith(device.effectiveTopic);
+      }
+      if (matches) {
         setState(() {
           device.isConnected = true;
           if (message.containsKey('isOn')) device.isOn = message['isOn'] as bool;
@@ -79,9 +100,6 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     return _devices.where((d) => d.room == _selectedRoom).toList();
   }
 
-  int get _activeDevicesCount => _devices.where((d) => d.isOn).length;
-  int get _totalDevices => _devices.length;
-
   @override
   void dispose() {
     _fabAnimationController.dispose();
@@ -92,64 +110,104 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: _buildAppBar(),
-      body: RefreshIndicator(
-        onRefresh: _refreshDevices,
-        child: CustomScrollView(
-          physics: const BouncingScrollPhysics(),
-          slivers: [
-            // Stats cards
-            SliverToBoxAdapter(child: _buildStatsRow()),
-            // Room filter chips
-            SliverToBoxAdapter(child: _buildRoomFilter()),
-            // Device grid
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 80),
-              sliver: _buildDeviceGrid(),
-            ),
-          ],
-        ),
-      ),
-      floatingActionButton: _buildFloatingButton(),
-    );
-  }
-
-  PreferredSizeWidget _buildAppBar() {
-    return AppBar(
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      body: _loaded
+          ? RefreshIndicator(
+              onRefresh: _refreshDevices,
+              child: CustomScrollView(
+                physics: const BouncingScrollPhysics(),
+                slivers: [
+                  SliverToBoxAdapter(child: _buildRoomFilter()),
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 80),
+                    sliver: _buildDeviceGrid(),
+                  ),
+                ],
+              ),
+            )
+          : const Center(child: CircularProgressIndicator()),
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          const Text(
-            'Domótica',
-            style: TextStyle(
-              fontFamily: AppTheme.fontName,
-              fontWeight: FontWeight.w700,
-              fontSize: 22,
-              color: AppTheme.darkText,
-            ),
+          FloatingActionButton.small(
+            heroTag: 'add_device',
+            onPressed: _openAddDevice,
+            backgroundColor: AppTheme.primaryAccent,
+            child: const Icon(Icons.add, color: Colors.white),
           ),
-          Text(
-            _isConnected ? 'Conectado al broker' : 'Desconectado',
-            style: TextStyle(
-              fontFamily: AppTheme.fontName,
-              fontWeight: FontWeight.w400,
-              fontSize: 12,
-              color: _isConnected ? AppTheme.success : AppTheme.error,
+          const SizedBox(height: 8),
+          ScaleTransition(
+            scale: CurvedAnimation(
+              parent: _fabAnimationController,
+              curve: Curves.easeOutBack,
+            ),
+            child: FloatingActionButton.extended(
+              heroTag: 'connect_broker',
+              onPressed: _isConnected ? null : _connectToBroker,
+              backgroundColor: _isConnected ? AppTheme.success : AppTheme.primaryAccent,
+              elevation: 4,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              icon: FaIcon(
+                _isConnected ? FontAwesomeIcons.check : FontAwesomeIcons.wifi,
+                color: Colors.white,
+                size: 18,
+              ),
+              label: Text(
+                _isConnected ? 'Conectado' : 'Conectar',
+                style: const TextStyle(
+                  fontFamily: AppTheme.fontName,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 14,
+                  color: Colors.white,
+                ),
+              ),
             ),
           ),
         ],
       ),
-      actions: [
-        // Settings button
-        IconButton(
-          icon: FaIcon(
-            FontAwesomeIcons.gear,
-            size: 20,
-            color: AppTheme.darkText,
+    );
+  }
+
+  PreferredSizeWidget _buildAppBar() {
+    final activeCount = _devices.where((d) => d.isOn).length;
+
+    return AppBar(
+      title: Row(
+        children: [
+          Image.asset('assets/linux.png', width: 32, height: 32),
+          const SizedBox(width: 10),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Domótica',
+                style: TextStyle(
+                  fontFamily: AppTheme.fontName,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 22,
+                  color: AppTheme.darkText,
+                ),
+              ),
+              Text(
+                _isConnected
+                    ? '$activeCount dispositivos activos'
+                    : 'Desconectado',
+                style: TextStyle(
+                  fontFamily: AppTheme.fontName,
+                  fontWeight: FontWeight.w400,
+                  fontSize: 12,
+                  color: _isConnected ? AppTheme.lightText : AppTheme.error,
+                ),
+              ),
+            ],
           ),
+        ],
+      ),
+      actions: [
+        IconButton(
+          icon: const FaIcon(FontAwesomeIcons.gear, size: 20, color: AppTheme.darkText),
           onPressed: _openBrokerConfig,
           tooltip: 'Configurar broker',
         ),
-        // Connection indicator
         Padding(
           padding: const EdgeInsets.only(right: 16),
           child: AnimatedContainer(
@@ -173,84 +231,10 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     );
   }
 
-  Widget _buildStatsRow() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: Row(
-        children: [
-          _buildStatCard(
-            icon: FontAwesomeIcons.solidLightbulb,
-            label: 'Activos',
-            value: '$_activeDevicesCount',
-            color: AppTheme.success,
-          ),
-          const SizedBox(width: 12),
-          _buildStatCard(
-            icon: FontAwesomeIcons.plug,
-            label: 'Total',
-            value: '$_totalDevices',
-            color: AppTheme.primaryAccent,
-          ),
-          const SizedBox(width: 12),
-          _buildStatCard(
-            icon: FontAwesomeIcons.wifi,
-            label: 'Broker',
-            value: _isConnected ? 'OK' : '--',
-            color: _isConnected ? AppTheme.success : AppTheme.error,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildStatCard({
-    required FaIconData icon,
-    required String label,
-    required String value,
-    required Color color,
-  }) {
-    return Expanded(
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 300),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: AppTheme.cardBackground,
-          borderRadius: BorderRadius.circular(14),
-          boxShadow: AppTheme.cardShadow,
-        ),
-        child: Column(
-          children: [
-            FaIcon(icon, color: color, size: 20),
-            const SizedBox(height: 6),
-            Text(
-              value,
-              style: TextStyle(
-                fontFamily: AppTheme.fontName,
-                fontWeight: FontWeight.w700,
-                fontSize: 20,
-                color: color,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: const TextStyle(
-                fontFamily: AppTheme.fontName,
-                fontWeight: FontWeight.w400,
-                fontSize: 11,
-                color: AppTheme.lightText,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildRoomFilter() {
     return Container(
       height: 48,
-      margin: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
@@ -266,9 +250,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                 duration: const Duration(milliseconds: 250),
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                 decoration: BoxDecoration(
-                  color: isSelected
-                      ? AppTheme.primaryAccent
-                      : AppTheme.cardBackground,
+                  color: isSelected ? AppTheme.primaryAccent : AppTheme.cardBackground,
                   borderRadius: BorderRadius.circular(20),
                   border: Border.all(
                     color: isSelected
@@ -304,14 +286,17 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              FaIcon(FontAwesomeIcons.magnifyingGlass, size: 48, color: AppTheme.deactivatedText),
+              const FaIcon(FontAwesomeIcons.magnifyingGlass, size: 48, color: AppTheme.deactivatedText),
               const SizedBox(height: 16),
               const Text(
                 'No hay dispositivos en esta habitación',
-                style: TextStyle(
-                  fontFamily: AppTheme.fontName,
-                  color: AppTheme.lightText,
-                ),
+                style: TextStyle(fontFamily: AppTheme.fontName, color: AppTheme.lightText),
+              ),
+              const SizedBox(height: 8),
+              TextButton.icon(
+                onPressed: _openAddDevice,
+                icon: const Icon(Icons.add),
+                label: const Text('Agregar dispositivo'),
               ),
             ],
           ),
@@ -327,45 +312,12 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
         childAspectRatio: 0.85,
       ),
       delegate: SliverChildBuilderDelegate(
-        (context, index) {
-          return DeviceCard(
-            device: devices[index],
-            onTap: () => _openDeviceDetail(devices[index]),
-            onToggle: () => _toggleDevice(devices[index]),
-          );
-        },
+        (context, index) => DeviceCard(
+          device: devices[index],
+          onTap: () => _openDeviceDetail(devices[index]),
+          onToggle: () => _toggleDevice(devices[index]),
+        ),
         childCount: devices.length,
-      ),
-    );
-  }
-
-  Widget _buildFloatingButton() {
-    return ScaleTransition(
-      scale: CurvedAnimation(
-        parent: _fabAnimationController,
-        curve: Curves.easeOutBack,
-      ),
-      child: FloatingActionButton.extended(
-        onPressed: _isConnected ? null : _connectToBroker,
-        backgroundColor: _isConnected ? AppTheme.success : AppTheme.primaryAccent,
-        elevation: 4,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-        ),
-        icon: FaIcon(
-          _isConnected ? FontAwesomeIcons.check : FontAwesomeIcons.wifi,
-          color: Colors.white,
-          size: 18,
-        ),
-        label: Text(
-          _isConnected ? 'Conectado' : 'Conectar Broker',
-          style: const TextStyle(
-            fontFamily: AppTheme.fontName,
-            fontWeight: FontWeight.w600,
-            fontSize: 14,
-            color: Colors.white,
-          ),
-        ),
       ),
     );
   }
@@ -376,11 +328,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
       setState(() => _isConnected = connected);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            connected
-                ? 'Conectado al broker Mosquitto'
-                : 'Error al conectar con el broker',
-          ),
+          content: Text(connected ? 'Conectado al broker Mosquitto' : 'Error al conectar con el broker'),
           backgroundColor: connected ? AppTheme.success : AppTheme.error,
         ),
       );
@@ -392,10 +340,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
       context,
       PageRouteBuilder(
         pageBuilder: (context, animation, secondaryAnimation) =>
-            DeviceDetailScreen(
-          device: device,
-          mqttService: widget.mqttService,
-        ),
+            DeviceDetailScreen(device: device, mqttService: widget.mqttService),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           return FadeThroughTransition(
             animation: animation,
@@ -412,33 +357,43 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
 
   void _toggleDevice(Device device) {
     setState(() {
-      device.isOn = !device.isOn;
       if (device.isOn && device.hasSlider && device.value == 0) {
         device.value = device.maxValue * 0.5;
       }
     });
 
     if (_isConnected) {
-      widget.mqttService.publish(device.type.mqttTopic, {
+      widget.mqttService.publish(device.effectiveTopic, {
         'command': device.isOn ? 'on' : 'off',
         'deviceId': device.id,
       });
     }
   }
 
+  void _openAddDevice() {
+    Navigator.push<Device>(
+      context,
+      MaterialPageRoute(builder: (_) => const AddDeviceScreen()),
+    ).then((newDevice) {
+      if (newDevice != null && mounted) {
+        setState(() => _devices.add(newDevice));
+        _saveDevices();
+        if (_isConnected) {
+          widget.mqttService.subscribe('${newDevice.effectiveTopic}/status');
+        }
+      }
+    });
+  }
+
   void _openBrokerConfig() {
     Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (context) => BrokerConfigScreen(
-          mqttService: widget.mqttService,
-        ),
+        builder: (context) => BrokerConfigScreen(mqttService: widget.mqttService),
       ),
     ).then((changed) {
       if (mounted && changed == true) {
-        setState(() {
-          _isConnected = widget.mqttService.isConnected;
-        });
+        setState(() => _isConnected = widget.mqttService.isConnected);
       }
     });
   }
@@ -446,5 +401,11 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   Future<void> _refreshDevices() async {
     await Future.delayed(const Duration(milliseconds: 800));
     if (mounted) setState(() {});
+  }
+
+  Future<void> _saveDevices() async {
+    final sampleIds = Device.sampleDevices.map((d) => d.id).toSet();
+    final custom = _devices.where((d) => !sampleIds.contains(d.id)).toList();
+    await ConfigPersistence.saveDevices(custom);
   }
 }
