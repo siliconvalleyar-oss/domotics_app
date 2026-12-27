@@ -7,8 +7,9 @@ import 'services/mqtt_service.dart';
 import 'services/config_persistence.dart';
 import 'screens/dashboard_screen.dart';
 import 'screens/scenes_screen.dart';
-import 'screens/crypto_screen.dart';
 import 'screens/energy_screen.dart';
+import 'screens/crypto_screen.dart';
+import 'screens/raspi_screen.dart';
 import 'screens/monitor_screen.dart';
 
 void main() async {
@@ -77,6 +78,7 @@ class _MainShellState extends State<MainShell> {
       ScenesScreen(mqttService: widget.mqttService),
       EnergyScreen(mqttService: widget.mqttService),
       const CryptoScreen(),
+      RaspberryScreen(mqttService: widget.mqttService),
       MonitorScreen(mqttService: widget.mqttService),
     ];
 
